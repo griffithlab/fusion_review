@@ -48,8 +48,14 @@ cd rnaseq
 gsutil -m rsync -r -x '.*\.(bam|bai)$' gs://jlf-rcrf-immuno-outputs/JLF-100-038-v2/final_results/final_results_BG/rnaseq .
 ```
 
+### Run the fusion filtering script in Docker
+The script and its dependencies are packaged in a Docker image hosted on Docker Hub under the griffithlab organization: [griffithlab/fusion_review](https://hub.docker.com/r/griffithlab/fusion_review). The image is built from the `Dockerfile` in this repository (see the comment at the top of that file for the build command). Images are tagged by version; the current release is `1.0`.
+
+The image is multi-architecture (`linux/amd64` and `linux/arm64`), so the same tag runs natively on Linux machines, Intel Macs and Apple Silicon Macs. Docker selects the right variant automatically.
+
 ```bash
-docker run -it --env WORKING_BASE -v $WORKING_BASE/:$WORKING_BASE/ -v /$HOME/.config/gcloud:/root/.config/gcloud kcotto/fusion_review /bin/bash
+docker pull griffithlab/fusion_review:1.0
+docker run -it --env WORKING_BASE -v $WORKING_BASE/:$WORKING_BASE/ -v /$HOME/.config/gcloud:/root/.config/gcloud griffithlab/fusion_review:1.0 /bin/bash
 
 cd $WORKING_BASE
 python3 /opt/scripts/filter_fusions.py -WB  $WORKING_BASE -f final_results
