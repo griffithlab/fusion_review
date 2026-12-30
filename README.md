@@ -49,18 +49,18 @@ gsutil -m rsync -r -x '.*\.(bam|bai)$' gs://jlf-rcrf-immuno-outputs/JLF-100-038-
 ```
 
 ### Run the fusion filtering script in Docker
-The script and its dependencies are packaged in a Docker image hosted on Docker Hub under the griffithlab organization: [griffithlab/fusion_review](https://hub.docker.com/r/griffithlab/fusion_review). The image is built from the `Dockerfile` in this repository (see the comment at the top of that file for the build command). Images are tagged by version; the current release is `1.1`. Do not use `1.0`: its script reads the cancer gene list from a path that does not exist in the image, so it fails.
+The script and its dependencies are packaged in a Docker image hosted on Docker Hub under the griffithlab organization: [griffithlab/fusion_review](https://hub.docker.com/r/griffithlab/fusion_review). The image is built from the `Dockerfile` in this repository (see the comment at the top of that file for the build command). Images are tagged by version; the current release is `1.2`. Do not use `1.0`: its script reads the cancer gene list from a path that does not exist in the image, so it fails.
 
 The image is multi-architecture (`linux/amd64` and `linux/arm64`), so the same tag runs natively on Linux machines, Intel Macs and Apple Silicon Macs. Docker selects the right variant automatically.
 
 The script only reads local files, so no Google Cloud credentials need to be mounted.
 
 ```bash
-docker pull griffithlab/fusion_review:1.1
+docker pull griffithlab/fusion_review:1.2
 docker run -it --rm \
   --env WORKING_BASE \
   -v $WORKING_BASE/:$WORKING_BASE/ \
-  griffithlab/fusion_review:1.1 \
+  griffithlab/fusion_review:1.2 \
   python3 /opt/scripts/filter_fusions.py --working-base $WORKING_BASE --final-results final_results
 ```
 
