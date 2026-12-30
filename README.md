@@ -53,10 +53,65 @@ The script and its dependencies are packaged in a Docker image hosted on Docker 
 
 The image is multi-architecture (`linux/amd64` and `linux/arm64`), so the same tag runs natively on Linux machines, Intel Macs and Apple Silicon Macs. Docker selects the right variant automatically.
 
+**Note:** the published `1.0` image predates the options below. It ships a script that accepts only `-WB` and `--fin_results`, and it does not write the companion FASTA files. Rebuild and push a new tag from this repository to pick up the current script, or mount this repository's `scripts/` over `/opt/scripts` as shown.
+
+The script only reads local files, so no Google Cloud credentials need to be mounted.
+
 ```bash
 docker pull griffithlab/fusion_review:1.0
-docker run -it --env WORKING_BASE -v $WORKING_BASE/:$WORKING_BASE/ -v /$HOME/.config/gcloud:/root/.config/gcloud griffithlab/fusion_review:1.0 /bin/bash
-
-cd $WORKING_BASE
-python3 /opt/scripts/filter_fusions.py -WB  $WORKING_BASE -f final_results
+docker run -it --rm \
+  --env WORKING_BASE \
+  -v $WORKING_BASE/:$WORKING_BASE/ \
+  -v $PWD/scripts:/opt/scripts:ro \
+  griffithlab/fusion_review:1.0 \
+  python3 /opt/scripts/filter_fusions.py --working-base $WORKING_BASE --final-results final_results
 ```
+
+Drop the `-v $PWD/scripts:/opt/scripts:ro` line once an image containing the current script has been published. Run the command from the root of this repository, since `$PWD/scripts` is where it finds the script and the cancer gene list.
+
+### Run the fusion filtering script without Docker
+The script needs Python 3 plus the packages in `scripts/requirements.txt`:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r scripts/requirements.txt
+
+.venv/bin/python scripts/filter_fusions.py \
+  --working-base $WORKING_BASE \
+  --final-results final_results
+```
+
+### Options
+```
+-w, --working-base DIR   (required) Case working directory holding the final results folder.
+-f, --final-results NAME (required) Name of the final results folder inside it, e.g. final_results.
+-o, --output-dir DIR     Where to write the outputs. Default: <working-base>/<final-results>/fusion_review/
+-c, --cancer-genes TSV   Cancer Gene Census TSV with 'Gene Symbol' and 'Role in Cancer' columns.
+                         Default: CancerGeneCensus-Mar2023.tsv next to the script.
+```
+
+The older `-WB` and `--fin_results` spellings are still accepted. Run `filter_fusions.py --help` for the full description, including the input files the script expects to find.
+
+### Outputs
+Written to `--output-dir`:
+
+| file | contents |
+| --- | --- |
+| `tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv` | Filtered fusions merged with pVACfuse class I epitopes |
+| `tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv` | The same for class II |
+| `agfusion_cds.fa`, `agfusion_protein.fa` | AGFusion CDS and protein sequences |
+| `fusion_cds.fa`, `fusion_protein.fa` | STAR-Fusion CDS and protein sequences |
+
+Each review TSV is only written if the matching pVACfuse file exists.
+
+Whole CDS and protein sequences go to the FASTA files rather than into the table, because a single sequence can run to tens of thousands of characters. Excel caps a cell at 32,767 characters and wraps the overflow onto a following line, which silently turns one record into two when the table is opened. In place of each sequence column the TSV keeps a count — `AGFUS_CDS_SEQUENCE_N`, `AGFUS_TRANSL_N`, `FUSION_CDS_N` and `FUSION_TRANSL_N`.
+
+FASTA records are named by the `FusionKey` column of the review TSVs, so a row's sequences can be pulled out by that key:
+
+```bash
+awk '/^>/{p = /^>HIC2_PI4KA/} p' agfusion_protein.fa
+```
+
+(Sequences are wrapped at 60 characters, so `grep -A1` would return only the first line of one.)
+
+The sequences are per-fusion while the table is one row per epitope, so records are deduplicated on `FusionKey`. Where AGFusion reported several isoforms for one fusion, each is its own record with an `|isoform<n>` suffix.
