@@ -99,10 +99,14 @@ Written to `--output-dir`:
 | --- | --- |
 | `tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv` | Filtered fusions merged with pVACfuse class I epitopes |
 | `tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv` | The same for class II |
+| `tumor-exome.all_epitopes.aggregated.mhc_i.review.xlsx` | The class I table as a workbook, for opening in Excel |
+| `tumor-exome.all_epitopes.aggregated.mhc_ii.review.xlsx` | The same for class II |
 | `agfusion_cds.fa`, `agfusion_protein.fa` | AGFusion CDS and protein sequences |
 | `fusion_cds.fa`, `fusion_protein.fa` | STAR-Fusion CDS and protein sequences |
 
-Each review TSV is only written if the matching pVACfuse file exists.
+Each review TSV is only written if the matching pVACfuse file exists, and each `.xlsx` is a copy of the TSV beside it.
+
+The `.xlsx` copies hold the same values as the TSVs, with one difference: gene symbols (`Gene`, `#FusionName`, `FusionPartners`, `LeftGene*`, `RightGene*`), ranges (`CDS_LEFT_RANGE`, `CDS_RIGHT_RANGE`) and identifiers (`FusionKey`, `TranscriptKey`, `CDS_LEFT_ID`, `CDS_RIGHT_ID`, `Best Transcript`) are stored as text. Left to itself Excel reads `SEPT9` and `MARCH1` as dates, and `1-1234` as a date too. They need `openpyxl`, which is in `scripts/requirements.txt` and in the Docker image; if it is missing the TSVs are still written and the script warns.
 
 Whole CDS and protein sequences go to the FASTA files rather than into the table, because a single sequence can run to tens of thousands of characters. Excel caps a cell at 32,767 characters and wraps the overflow onto a following line, which silently turns one record into two when the table is opened. In place of each sequence column the TSV keeps a count — `AGFUS_CDS_SEQUENCE_N`, `AGFUS_TRANSL_N`, `FUSION_CDS_N` and `FUSION_TRANSL_N`.
 

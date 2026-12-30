@@ -37,9 +37,11 @@ Filtering:
      strands or more than 1 Mb apart.
 
 Outputs (written to --output-dir; default <working-base>/<final-results>/fusion_review/):
-  tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv
-  tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv
-  Each is only written if the matching pVACfuse file exists.
+  tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv   (and .xlsx)
+  tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv  (and .xlsx)
+  Each is only written if the matching pVACfuse file exists. The .xlsx copy is
+  the same table, with gene symbols, ranges and identifiers written as text so
+  Excel does not reinterpret them as dates or numbers.
 
   agfusion_cds.fa, agfusion_protein.fa, fusion_cds.fa, fusion_protein.fa
   Whole CDS and protein sequences are written here instead of inline, because a
@@ -357,6 +359,72 @@ def replace_sequences_with_counts(df):
         out.insert(position, column + COUNT_SUFFIX, counts)
     return out
 
+# ---- XLSX CONVENIENCE COPIES -----------------------------------------------
+# Excel silently reinterprets some values on import: gene symbols such as SEPT9
+# and MARCH1 become dates, and so do ranges such as "1-1234". These columns are
+# written as text so they survive. Everything else is written as-is.
+XLSX_TEXT_COLUMNS = frozenset({
+    "Gene", "#FusionName", "FusionPartners",          # gene symbols
+    "CDS_LEFT_RANGE", "CDS_RIGHT_RANGE",              # read as dates
+    "FusionKey", "FusionKey_nocat", "TranscriptKey",  # identifiers
+    "CDS_LEFT_ID", "CDS_RIGHT_ID",
+    "CDS_LEFT_ID_N", "CDS_RIGHT_ID_N",
+    "Best Transcript",
+})
+XLSX_TEXT_PREFIXES = ("LeftGene", "RightGene")        # gene symbols, several suffixes
+
+def _is_text_column(name):
+    return name in XLSX_TEXT_COLUMNS or name.startswith(XLSX_TEXT_PREFIXES)
+
+def write_xlsx_copy(df, tsv_path):
+    """Write an .xlsx copy of a review table next to its TSV, for opening in Excel."""
+    try:
+        from openpyxl import Workbook
+    except ImportError:
+        print("[WARN] openpyxl is not installed; skipping .xlsx copy. "
+              "Install it with: pip install -r scripts/requirements.txt")
+        return None
+
+    path = os.path.splitext(tsv_path)[0] + ".xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "review"
+
+    columns = list(df.columns)
+    ws.append(columns)
+    text_flags = [_is_text_column(c) for c in columns]
+
+    for record in df.itertuples(index=False, name=None):
+        row = []
+        for value, as_text in zip(record, text_flags):
+            if value is None or (isinstance(value, float) and pd.isna(value)):
+                row.append(None)
+            elif as_text:
+                row.append(str(value))
+            else:
+                row.append(value)
+        ws.append(row)
+
+    for column_index, as_text in enumerate(text_flags, start=1):
+        if not as_text:
+            continue
+        for cell in ws.iter_cols(min_col=column_index, max_col=column_index,
+                                 min_row=2, max_row=ws.max_row):
+            for c in cell:
+                c.number_format = "@"
+                # A leading '=', '+' or '@' would otherwise be stored as a formula.
+                if isinstance(c.value, str) and c.value[:1] in {"=", "+", "@"}:
+                    c.data_type = "s"
+
+    try:
+        wb.save(path)
+    except OSError as e:
+        print(f"[WARN] Could not write {path}: {e}. "
+              "If it is open in Excel, close it and run the script again.")
+        return None
+    print(f"[OK] Wrote Excel copy: {path} (rows: {len(df)}, columns: {len(columns)})")
+    return path
+
 # ---- MAIN ------------------------------------------------------------------
 def main():
     args = parse_arguments()
@@ -525,13 +593,16 @@ def main():
             if c in merged_class_i_df.columns:
                 merged_class_i_df.drop(columns=[c], inplace=True)
         review_frames.append(merged_class_i_df)
-        replace_sequences_with_counts(merged_class_i_df).to_csv(
-            f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv",
+        review_class_i_df = replace_sequences_with_counts(merged_class_i_df)
+        review_class_i_path = f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv"
+        review_class_i_df.to_csv(
+            review_class_i_path,
             sep="\t",
             index=False
         )
-        print(f"[OK] Wrote MHC I review: {fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv  "
+        print(f"[OK] Wrote MHC I review: {review_class_i_path}  "
               f"(rows: {len(merged_class_i_df)})")
+        write_xlsx_copy(review_class_i_df, review_class_i_path)
     except FileNotFoundError as e:
         print(f"[WARN] Skipping MHC I merge: {e}")
 
@@ -551,13 +622,16 @@ def main():
             if c in merged_class_ii_df.columns:
                 merged_class_ii_df.drop(columns=[c], inplace=True)
         review_frames.append(merged_class_ii_df)
-        replace_sequences_with_counts(merged_class_ii_df).to_csv(
-            f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv",
+        review_class_ii_df = replace_sequences_with_counts(merged_class_ii_df)
+        review_class_ii_path = f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv"
+        review_class_ii_df.to_csv(
+            review_class_ii_path,
             sep="\t",
             index=False
         )
-        print(f"[OK] Wrote MHC II review: {fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv "
+        print(f"[OK] Wrote MHC II review: {review_class_ii_path} "
               f"(rows: {len(merged_class_ii_df)})")
+        write_xlsx_copy(review_class_ii_df, review_class_ii_path)
     except FileNotFoundError as e:
         print(f"[WARN] Skipping MHC II merge: {e}")
 
