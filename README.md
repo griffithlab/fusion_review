@@ -49,25 +49,20 @@ gsutil -m rsync -r -x '.*\.(bam|bai)$' gs://jlf-rcrf-immuno-outputs/JLF-100-038-
 ```
 
 ### Run the fusion filtering script in Docker
-The script and its dependencies are packaged in a Docker image hosted on Docker Hub under the griffithlab organization: [griffithlab/fusion_review](https://hub.docker.com/r/griffithlab/fusion_review). The image is built from the `Dockerfile` in this repository (see the comment at the top of that file for the build command). Images are tagged by version; the current release is `1.0`.
+The script and its dependencies are packaged in a Docker image hosted on Docker Hub under the griffithlab organization: [griffithlab/fusion_review](https://hub.docker.com/r/griffithlab/fusion_review). The image is built from the `Dockerfile` in this repository (see the comment at the top of that file for the build command). Images are tagged by version; the current release is `1.1`. Do not use `1.0`: its script reads the cancer gene list from a path that does not exist in the image, so it fails.
 
 The image is multi-architecture (`linux/amd64` and `linux/arm64`), so the same tag runs natively on Linux machines, Intel Macs and Apple Silicon Macs. Docker selects the right variant automatically.
-
-**Note:** the published `1.0` image predates the options below. It ships a script that accepts only `-WB` and `--fin_results`, and it does not write the companion FASTA files. Rebuild and push a new tag from this repository to pick up the current script, or mount this repository's `scripts/` over `/opt/scripts` as shown.
 
 The script only reads local files, so no Google Cloud credentials need to be mounted.
 
 ```bash
-docker pull griffithlab/fusion_review:1.0
+docker pull griffithlab/fusion_review:1.1
 docker run -it --rm \
   --env WORKING_BASE \
   -v $WORKING_BASE/:$WORKING_BASE/ \
-  -v $PWD/scripts:/opt/scripts:ro \
-  griffithlab/fusion_review:1.0 \
+  griffithlab/fusion_review:1.1 \
   python3 /opt/scripts/filter_fusions.py --working-base $WORKING_BASE --final-results final_results
 ```
-
-Drop the `-v $PWD/scripts:/opt/scripts:ro` line once an image containing the current script has been published. Run the command from the root of this repository, since `$PWD/scripts` is where it finds the script and the cancer gene list.
 
 ### Run the fusion filtering script without Docker
 The script needs Python 3 plus the packages in `scripts/requirements.txt`:
