@@ -40,6 +40,13 @@ Outputs (written to --output-dir; default <working-base>/<final-results>/fusion_
   tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv
   tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv
   Each is only written if the matching pVACfuse file exists.
+
+  agfusion_cds.fa, agfusion_protein.fa, fusion_cds.fa, fusion_protein.fa
+  Whole CDS and protein sequences are written here instead of inline, because a
+  single sequence can exceed Excel's 32,767 character cell limit and corrupt the
+  table on open. Records are named by FusionKey, with an '|isoform<n>' suffix
+  where AGFusion reported several isoforms. The review TSVs keep a count column
+  (e.g. AGFUS_CDS_SEQUENCE_N) in place of each sequence column.
 """
 
 HELP_EPILOG = """\
@@ -274,6 +281,82 @@ def _norm_cds(x):
     x = str(x)
     return None if x in {".", "nan", "None"} else x
 
+# ---- BULK SEQUENCE OFFLOAD -------------------------------------------------
+# These columns hold whole CDS / protein sequences. Left inline they dominate the
+# review TSV (one AGFusion cell reached 52,817 characters on a real case) and they
+# break Excel, which caps a cell at 32,767 characters and wraps the overflow onto
+# a following line -- so a 17-line TSV opened as 27 rows. They are written to
+# companion FASTA files instead, keyed by FusionKey.
+SEQUENCE_COLUMNS = (
+    ("AGFUS_CDS_SEQUENCE", "agfusion_cds"),
+    ("AGFUS_TRANSL",       "agfusion_protein"),
+    ("FUSION_CDS",         "fusion_cds"),
+    ("FUSION_TRANSL",      "fusion_protein"),
+)
+SEQUENCE_SEPARATOR = ";"   # AGFusion isoforms arrive joined by this
+COUNT_SUFFIX = "_N"
+FASTA_WRAP = 60
+
+def _sequence_list(value):
+    """Split one stored cell into its individual sequences, dropping empties."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return []
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "."}:
+        return []
+    return [s for s in (part.strip() for part in text.split(SEQUENCE_SEPARATOR)) if s]
+
+def _wrap_fasta(seq, width=FASTA_WRAP):
+    return "\n".join(seq[i:i + width] for i in range(0, len(seq), width))
+
+def write_sequence_fastas(df, fusion_dir, key_column="FusionKey"):
+    """
+    Write each bulk sequence column to its own FASTA, one record per isoform.
+
+    The sequences are per-fusion but the review table is per-epitope, so the same
+    sequence is repeated on several rows; records are deduplicated on FusionKey.
+    Where a cell held several AGFusion isoforms, each becomes its own record named
+    '<FusionKey>|isoform<n>'.
+    """
+    written = []
+    if key_column not in df.columns:
+        print(f"[WARN] No {key_column} column; skipping FASTA output.")
+        return written
+    for column, basename in SEQUENCE_COLUMNS:
+        if column not in df.columns:
+            continue
+        path = os.path.join(fusion_dir, f"{basename}.fa")
+        seen, records = set(), 0
+        with open(path, "w") as out:
+            for key, value in zip(df[key_column], df[column]):
+                if key in seen:
+                    continue
+                seen.add(key)
+                seqs = _sequence_list(value)
+                for n, seq in enumerate(seqs, start=1):
+                    name = f"{key}|isoform{n}" if len(seqs) > 1 else str(key)
+                    out.write(f">{name}\n{_wrap_fasta(seq)}\n")
+                    records += 1
+        if records:
+            written.append((column, path, records))
+            print(f"[OK] Wrote {column} as {records} record(s) for {len(seen)} fusion(s): {path}")
+        else:
+            os.remove(path)
+            print(f"[WARN] No sequences found in {column}; no FASTA written.")
+    return written
+
+def replace_sequences_with_counts(df):
+    """Swap each bulk sequence column for a count, keeping the original position."""
+    out = df.copy()
+    for column, _basename in SEQUENCE_COLUMNS:
+        if column not in out.columns:
+            continue
+        counts = out[column].map(lambda v: len(_sequence_list(v)))
+        position = out.columns.get_loc(column)
+        out.drop(columns=[column], inplace=True)
+        out.insert(position, column + COUNT_SUFFIX, counts)
+    return out
+
 # ---- MAIN ------------------------------------------------------------------
 def main():
     args = parse_arguments()
@@ -423,6 +506,9 @@ def main():
     )
 
     # --- Merge with pVACfuse aggregated outputs (MHC I & II)
+    # Keep the merged frames so the companion FASTAs cover exactly the fusions
+    # that reach a review TSV, not every fusion that survived the filters.
+    review_frames = []
     try:
         pvacfuse_file_mhc_i = _safe_glob_one(f"{results_dir}/pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv")
         pvacfuse_df_mhc_i = pd.read_csv(pvacfuse_file_mhc_i, sep="\t")
@@ -438,7 +524,8 @@ def main():
         for c in ["JunctionReads","SpanningFrags","CounterFusionLeftReads","CounterFusionRightReads"]:
             if c in merged_class_i_df.columns:
                 merged_class_i_df.drop(columns=[c], inplace=True)
-        merged_class_i_df.to_csv(
+        review_frames.append(merged_class_i_df)
+        replace_sequences_with_counts(merged_class_i_df).to_csv(
             f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv",
             sep="\t",
             index=False
@@ -463,7 +550,8 @@ def main():
         for c in ["JunctionReads","SpanningFrags","CounterFusionLeftReads","CounterFusionRightReads"]:
             if c in merged_class_ii_df.columns:
                 merged_class_ii_df.drop(columns=[c], inplace=True)
-        merged_class_ii_df.to_csv(
+        review_frames.append(merged_class_ii_df)
+        replace_sequences_with_counts(merged_class_ii_df).to_csv(
             f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv",
             sep="\t",
             index=False
@@ -472,6 +560,10 @@ def main():
               f"(rows: {len(merged_class_ii_df)})")
     except FileNotFoundError as e:
         print(f"[WARN] Skipping MHC II merge: {e}")
+
+    # --- Companion FASTAs for the bulk sequence columns
+    if review_frames:
+        write_sequence_fastas(pd.concat(review_frames, ignore_index=True), fusion_dir)
 
     # Small summary
     print(f"[Summary] FusionInspector input: {len(fusion_candidates_df)}")
