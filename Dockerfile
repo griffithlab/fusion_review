@@ -1,4 +1,5 @@
-# bsub -G compute-oncology -q oncology-interactive -Is -a 'docker_build(griffithlab/fusion_review)' -- --tag griffithlab/fusion_review .
+# Multi-arch build (linux/amd64 for Linux/Intel Macs, linux/arm64 for Apple Silicon Macs) and push to Docker Hub:
+# docker buildx build --platform linux/amd64,linux/arm64 -t griffithlab/fusion_review:<version> --push .
 
 FROM python:3.11-slim-bookworm
 
