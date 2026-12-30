@@ -17,21 +17,94 @@ Date: August 2024 (rev)
 """
 
 # ---- PARSE ARGUMENTS -------------------------------------------------------
-def parse_arguments():
+HELP_DESCRIPTION = """\
+Filter fusion candidates from FusionInspector, annotate them with STAR-Fusion
+and AGFusion, and merge them with pVACfuse epitope predictions so they can be
+reviewed.
+
+Inputs (read from <working-base>/<final-results>/):
+  rnaseq/fusioninspector_evidence/finspector.FusionInspector.fusions.tsv   (required)
+  rnaseq/star_fusion/results/star-fusion.fusion_predictions.abridged.coding_effect.tsv  (required)
+  rnaseq/star_fusion/results/agfusion_results/ or agfusion_results.zip     (optional)
+  pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv                             (optional)
+  pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv                            (optional)
+
+Filtering:
+  1. Support: JunctionReadCount > 0 and JunctionReadCount + SpanningFragCount > 5.
+  2. Readthrough: keep a fusion if either partner is a fusion gene in the cancer
+     gene list (Role in Cancer contains "fusion"), or the partners are on
+     different chromosomes, or they are on the same chromosome but on different
+     strands or more than 1 Mb apart.
+
+Outputs (written to --output-dir; default <working-base>/<final-results>/fusion_review/):
+  tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv   (and .xlsx)
+  tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv  (and .xlsx)
+  Each is only written if the matching pVACfuse file exists. The .xlsx copy is
+  the same table, with gene symbols, ranges and identifiers written as text so
+  Excel does not reinterpret them as dates or numbers.
+
+  agfusion_cds.fa, agfusion_protein.fa, fusion_cds.fa, fusion_protein.fa
+  Whole CDS and protein sequences are written here instead of inline, because a
+  single sequence can exceed Excel's 32,767 character cell limit and corrupt the
+  table on open. Records are named by FusionKey, with an '|isoform<n>' suffix
+  where AGFusion reported several isoforms. The review TSVs keep a count column
+  (e.g. AGFUS_CDS_SEQUENCE_N) in place of each sequence column.
+"""
+
+HELP_EPILOG = """\
+example:
+  python3 filter_fusions.py --working-base $WORKING_BASE --final-results final_results
+
+The older option names -WB and --fin_results are still accepted.
+"""
+
+
+def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
-        description="Filter fusions identified by FusionInspector and consolidate information from multiple fusion tools."
+        description=HELP_DESCRIPTION,
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "-WB",
-        required=True,
-        help="Path to the gcp_immuno folder of the trial (WORKING_BASE). Should include trailing slash (e.g., /.../gcp_immuno/).",
+        "-w", "--working-base",
+        dest="working_base",
+        metavar="DIR",
+        help="(required) Case working directory that contains the final results folder "
+             "(the $WORKING_BASE used in the README). A trailing slash is optional.",
     )
     parser.add_argument(
-        "-f", "--fin_results",
-        required=True,
-        help="Final results folder name (under -WB). Output fusion_review/ will be created here."
+        "-f", "--final-results",
+        dest="final_results",
+        metavar="NAME",
+        help="(required) Name of the final results folder inside the working base "
+             "(e.g. final_results).",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "-o", "--output-dir",
+        dest="output_dir",
+        metavar="DIR",
+        help="Directory to write the review TSVs to; created if it does not exist. "
+             "Default: <working-base>/<final-results>/fusion_review/",
+    )
+    parser.add_argument(
+        "-c", "--cancer-genes",
+        dest="cancer_genes",
+        metavar="TSV",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "CancerGeneCensus-Mar2023.tsv"),
+        help="Cancer gene list TSV with 'Gene Symbol' and 'Role in Cancer' columns "
+             "(Cancer Gene Census format). Default: CancerGeneCensus-Mar2023.tsv "
+             "next to this script.",
+    )
+    # Older option names, kept for backward compatibility but hidden from --help.
+    parser.add_argument("-WB", "--WB", dest="working_base", help=argparse.SUPPRESS)
+    parser.add_argument("--fin_results", dest="final_results", help=argparse.SUPPRESS)
+
+    args = parser.parse_args(argv)
+    missing = [opt for opt, val in (("--working-base", args.working_base),
+                                    ("--final-results", args.final_results)) if not val]
+    if missing:
+        parser.error("the following arguments are required: " + ", ".join(missing))
+    return args
 
 # ---- HELPERS ---------------------------------------------------------------
 def _safe_glob_one(pattern: str):
@@ -210,17 +283,159 @@ def _norm_cds(x):
     x = str(x)
     return None if x in {".", "nan", "None"} else x
 
+# ---- BULK SEQUENCE OFFLOAD -------------------------------------------------
+# These columns hold whole CDS / protein sequences. Left inline they dominate the
+# review TSV (one AGFusion cell reached 52,817 characters on a real case) and they
+# break Excel, which caps a cell at 32,767 characters and wraps the overflow onto
+# a following line -- so a 17-line TSV opened as 27 rows. They are written to
+# companion FASTA files instead, keyed by FusionKey.
+SEQUENCE_COLUMNS = (
+    ("AGFUS_CDS_SEQUENCE", "agfusion_cds"),
+    ("AGFUS_TRANSL",       "agfusion_protein"),
+    ("FUSION_CDS",         "fusion_cds"),
+    ("FUSION_TRANSL",      "fusion_protein"),
+)
+SEQUENCE_SEPARATOR = ";"   # AGFusion isoforms arrive joined by this
+COUNT_SUFFIX = "_N"
+FASTA_WRAP = 60
+
+def _sequence_list(value):
+    """Split one stored cell into its individual sequences, dropping empties."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return []
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "."}:
+        return []
+    return [s for s in (part.strip() for part in text.split(SEQUENCE_SEPARATOR)) if s]
+
+def _wrap_fasta(seq, width=FASTA_WRAP):
+    return "\n".join(seq[i:i + width] for i in range(0, len(seq), width))
+
+def write_sequence_fastas(df, fusion_dir, key_column="FusionKey"):
+    """
+    Write each bulk sequence column to its own FASTA, one record per isoform.
+
+    The sequences are per-fusion but the review table is per-epitope, so the same
+    sequence is repeated on several rows; records are deduplicated on FusionKey.
+    Where a cell held several AGFusion isoforms, each becomes its own record named
+    '<FusionKey>|isoform<n>'.
+    """
+    written = []
+    if key_column not in df.columns:
+        print(f"[WARN] No {key_column} column; skipping FASTA output.")
+        return written
+    for column, basename in SEQUENCE_COLUMNS:
+        if column not in df.columns:
+            continue
+        path = os.path.join(fusion_dir, f"{basename}.fa")
+        seen, records = set(), 0
+        with open(path, "w") as out:
+            for key, value in zip(df[key_column], df[column]):
+                if key in seen:
+                    continue
+                seen.add(key)
+                seqs = _sequence_list(value)
+                for n, seq in enumerate(seqs, start=1):
+                    name = f"{key}|isoform{n}" if len(seqs) > 1 else str(key)
+                    out.write(f">{name}\n{_wrap_fasta(seq)}\n")
+                    records += 1
+        if records:
+            written.append((column, path, records))
+            print(f"[OK] Wrote {column} as {records} record(s) for {len(seen)} fusion(s): {path}")
+        else:
+            os.remove(path)
+            print(f"[WARN] No sequences found in {column}; no FASTA written.")
+    return written
+
+def replace_sequences_with_counts(df):
+    """Swap each bulk sequence column for a count, keeping the original position."""
+    out = df.copy()
+    for column, _basename in SEQUENCE_COLUMNS:
+        if column not in out.columns:
+            continue
+        counts = out[column].map(lambda v: len(_sequence_list(v)))
+        position = out.columns.get_loc(column)
+        out.drop(columns=[column], inplace=True)
+        out.insert(position, column + COUNT_SUFFIX, counts)
+    return out
+
+# ---- XLSX CONVENIENCE COPIES -----------------------------------------------
+# Excel silently reinterprets some values on import: gene symbols such as SEPT9
+# and MARCH1 become dates, and so do ranges such as "1-1234". These columns are
+# written as text so they survive. Everything else is written as-is.
+XLSX_TEXT_COLUMNS = frozenset({
+    "Gene", "#FusionName", "FusionPartners",          # gene symbols
+    "CDS_LEFT_RANGE", "CDS_RIGHT_RANGE",              # read as dates
+    "FusionKey", "FusionKey_nocat", "TranscriptKey",  # identifiers
+    "CDS_LEFT_ID", "CDS_RIGHT_ID",
+    "CDS_LEFT_ID_N", "CDS_RIGHT_ID_N",
+    "Best Transcript",
+})
+XLSX_TEXT_PREFIXES = ("LeftGene", "RightGene")        # gene symbols, several suffixes
+
+def _is_text_column(name):
+    return name in XLSX_TEXT_COLUMNS or name.startswith(XLSX_TEXT_PREFIXES)
+
+def write_xlsx_copy(df, tsv_path):
+    """Write an .xlsx copy of a review table next to its TSV, for opening in Excel."""
+    try:
+        from openpyxl import Workbook
+    except ImportError:
+        print("[WARN] openpyxl is not installed; skipping .xlsx copy. "
+              "Install it with: pip install -r scripts/requirements.txt")
+        return None
+
+    path = os.path.splitext(tsv_path)[0] + ".xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "review"
+
+    columns = list(df.columns)
+    ws.append(columns)
+    text_flags = [_is_text_column(c) for c in columns]
+
+    for record in df.itertuples(index=False, name=None):
+        row = []
+        for value, as_text in zip(record, text_flags):
+            if value is None or (isinstance(value, float) and pd.isna(value)):
+                row.append(None)
+            elif as_text:
+                row.append(str(value))
+            else:
+                row.append(value)
+        ws.append(row)
+
+    for column_index, as_text in enumerate(text_flags, start=1):
+        if not as_text:
+            continue
+        for cell in ws.iter_cols(min_col=column_index, max_col=column_index,
+                                 min_row=2, max_row=ws.max_row):
+            for c in cell:
+                c.number_format = "@"
+                # A leading '=', '+' or '@' would otherwise be stored as a formula.
+                if isinstance(c.value, str) and c.value[:1] in {"=", "+", "@"}:
+                    c.data_type = "s"
+
+    try:
+        wb.save(path)
+    except OSError as e:
+        print(f"[WARN] Could not write {path}: {e}. "
+              "If it is open in Excel, close it and run the script again.")
+        return None
+    print(f"[OK] Wrote Excel copy: {path} (rows: {len(df)}, columns: {len(columns)})")
+    return path
+
 # ---- MAIN ------------------------------------------------------------------
 def main():
     args = parse_arguments()
-    final_result = args.fin_results
+    results_dir = os.path.join(args.working_base, args.final_results)
 
     fusioninspector_path = (
-        f"{args.WB}{final_result}/rnaseq/fusioninspector_evidence/finspector.FusionInspector.fusions.tsv"
+        f"{results_dir}/rnaseq/fusioninspector_evidence/finspector.FusionInspector.fusions.tsv"
     )
     fusion_candidates_df = pd.read_csv(fusioninspector_path, sep="\t")
 
-    fusion_dir = f"{args.WB}{final_result}/fusion_review"
+    fusion_dir = os.path.expanduser(args.output_dir) if args.output_dir else os.path.join(results_dir, "fusion_review")
     pathlib.Path(fusion_dir).mkdir(parents=True, exist_ok=True)
 
     # --- Support filters
@@ -234,7 +449,7 @@ def main():
     # (c) same chromosome AND (different strands OR abs(posL - posR) > 1,000,000)
     # NOTE: The code keeps same-chr/same-strand fusions only if they are FAR apart (>1Mb).
     # (This matches your code; original comment said '< 1,000,000', which would be opposite.)
-    cancer_genes = pd.read_csv("~/workspace/fusion_review/scripts/CancerGeneCensus-Mar2023.tsv", sep="\t")
+    cancer_genes = pd.read_csv(os.path.expanduser(args.cancer_genes), sep="\t")
     fusion_genes = cancer_genes[cancer_genes["Role in Cancer"].str.contains("fusion", case=False, na=False)]["Gene Symbol"].tolist()
 
     # Build boolean condition
@@ -256,7 +471,7 @@ def main():
     filtered_df = fusion_candidates_df_filt.loc[condition].copy()
 
     # --- Merge STAR-Fusion coding effects
-    star_fusion_path = f"{args.WB}{final_result}/rnaseq/star_fusion/results/star-fusion.fusion_predictions.abridged.coding_effect.tsv"
+    star_fusion_path = f"{results_dir}/rnaseq/star_fusion/results/star-fusion.fusion_predictions.abridged.coding_effect.tsv"
     star_fusion_df = pd.read_csv(star_fusion_path, sep="\t")
 
     merged_filtered_df = pd.merge(
@@ -274,8 +489,8 @@ def main():
 
     # --- AGFusion enrichment (optional)
     BP_TOLERANCE = 25
-    ag_dir = f"{args.WB}{final_result}/rnaseq/star_fusion/results/agfusion_results"
-    ag_zip = f"{args.WB}{final_result}/rnaseq/star_fusion/results/agfusion_results.zip"
+    ag_dir = f"{results_dir}/rnaseq/star_fusion/results/agfusion_results"
+    ag_zip = f"{results_dir}/rnaseq/star_fusion/results/agfusion_results.zip"
     agfusion_view = _collect_agfusion_view(ag_dir=ag_dir if os.path.isdir(ag_dir) else None,
                                            ag_zip=ag_zip if os.path.isfile(ag_zip) else None)
 
@@ -320,8 +535,8 @@ def main():
     )
 
     # --- pVACfuse-driven upgrade for no_cds_prediction and/or NA transcripts
-    map_i_nocat,  map_i_part  = _build_pvac_maps(f"{args.WB}{final_result}/pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv")
-    map_ii_nocat, map_ii_part = _build_pvac_maps(f"{args.WB}{final_result}/pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv")
+    map_i_nocat,  map_i_part  = _build_pvac_maps(f"{results_dir}/pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv")
+    map_ii_nocat, map_ii_part = _build_pvac_maps(f"{results_dir}/pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv")
 
     merged_filtered_df["FusionKey_nocat"] = merged_filtered_df["FusionPartners"] + "." + merged_filtered_df["TranscriptKey"]
 
@@ -359,8 +574,11 @@ def main():
     )
 
     # --- Merge with pVACfuse aggregated outputs (MHC I & II)
+    # Keep the merged frames so the companion FASTAs cover exactly the fusions
+    # that reach a review TSV, not every fusion that survived the filters.
+    review_frames = []
     try:
-        pvacfuse_file_mhc_i = _safe_glob_one(f"{args.WB}{final_result}/pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv")
+        pvacfuse_file_mhc_i = _safe_glob_one(f"{results_dir}/pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv")
         pvacfuse_df_mhc_i = pd.read_csv(pvacfuse_file_mhc_i, sep="\t")
         pvacfuse_df_mhc_i["FusionKey"] = pvacfuse_df_mhc_i["ID"].str.replace(
             r"^\d+\.(.*?\.(?:frameshift_fusion|inframe_fusion))\.\d+$", r"\1", regex=True
@@ -374,18 +592,22 @@ def main():
         for c in ["JunctionReads","SpanningFrags","CounterFusionLeftReads","CounterFusionRightReads"]:
             if c in merged_class_i_df.columns:
                 merged_class_i_df.drop(columns=[c], inplace=True)
-        merged_class_i_df.to_csv(
-            f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv",
+        review_frames.append(merged_class_i_df)
+        review_class_i_df = replace_sequences_with_counts(merged_class_i_df)
+        review_class_i_path = f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv"
+        review_class_i_df.to_csv(
+            review_class_i_path,
             sep="\t",
             index=False
         )
-        print(f"[OK] Wrote MHC I review: {fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv  "
+        print(f"[OK] Wrote MHC I review: {review_class_i_path}  "
               f"(rows: {len(merged_class_i_df)})")
+        write_xlsx_copy(review_class_i_df, review_class_i_path)
     except FileNotFoundError as e:
         print(f"[WARN] Skipping MHC I merge: {e}")
 
     try:
-        pvacfuse_file_mhc_ii = _safe_glob_one(f"{args.WB}{final_result}/pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv")
+        pvacfuse_file_mhc_ii = _safe_glob_one(f"{results_dir}/pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv")
         pvacfuse_df_mhc_ii = pd.read_csv(pvacfuse_file_mhc_ii, sep="\t")
         pvacfuse_df_mhc_ii["FusionKey"] = pvacfuse_df_mhc_ii["ID"].str.replace(
             r"^\d+\.(.*?\.(?:frameshift_fusion|inframe_fusion))\.\d+$", r"\1", regex=True
@@ -399,15 +621,23 @@ def main():
         for c in ["JunctionReads","SpanningFrags","CounterFusionLeftReads","CounterFusionRightReads"]:
             if c in merged_class_ii_df.columns:
                 merged_class_ii_df.drop(columns=[c], inplace=True)
-        merged_class_ii_df.to_csv(
-            f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv",
+        review_frames.append(merged_class_ii_df)
+        review_class_ii_df = replace_sequences_with_counts(merged_class_ii_df)
+        review_class_ii_path = f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv"
+        review_class_ii_df.to_csv(
+            review_class_ii_path,
             sep="\t",
             index=False
         )
-        print(f"[OK] Wrote MHC II review: {fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv "
+        print(f"[OK] Wrote MHC II review: {review_class_ii_path} "
               f"(rows: {len(merged_class_ii_df)})")
+        write_xlsx_copy(review_class_ii_df, review_class_ii_path)
     except FileNotFoundError as e:
         print(f"[WARN] Skipping MHC II merge: {e}")
+
+    # --- Companion FASTAs for the bulk sequence columns
+    if review_frames:
+        write_sequence_fastas(pd.concat(review_frames, ignore_index=True), fusion_dir)
 
     # Small summary
     print(f"[Summary] FusionInspector input: {len(fusion_candidates_df)}")
