@@ -106,7 +106,20 @@ def parse_arguments(argv=None):
         parser.error("the following arguments are required: " + ", ".join(missing))
     return args
 
+# Read counts pVACfuse repeats in its own columns; dropped so the merge does not show them twice.
+PVACFUSE_DROP_COLUMNS = ["JunctionReads", "SpanningFrags",
+                         "CounterFusionLeftReads", "CounterFusionRightReads"]
+
 # ---- HELPERS ---------------------------------------------------------------
+def _drop_present(df, columns):
+    """Drop whichever of `columns` the frame has, returning a new frame.
+
+    Not `inplace=True`: pandas deprecated that keyword in 4.0 (PDEP-8) and warns once per call,
+    which on a normal run buried the script's own output in deprecation notices.
+    """
+    present = [c for c in columns if c in df.columns]
+    return df.drop(columns=present) if present else df
+
 def _safe_glob_one(pattern: str):
     """Return a single matching path or raise a helpful error."""
     paths = glob.glob(pattern)
@@ -355,7 +368,7 @@ def replace_sequences_with_counts(df):
             continue
         counts = out[column].map(lambda v: len(_sequence_list(v)))
         position = out.columns.get_loc(column)
-        out.drop(columns=[column], inplace=True)
+        out = out.drop(columns=[column])
         out.insert(position, column + COUNT_SUFFIX, counts)
     return out
 
@@ -503,9 +516,9 @@ def main():
             & ((merged_filtered_df["FI_RIGHT_POS"] - merged_filtered_df["AGFUS_RIGHT_POS"]).abs() <= BP_TOLERANCE)
         )
 
-    for col in ["AGFUS_LEFT_CDS","AGFUS_RIGHT_CDS","AGFUS_LEFT_TX","AGFUS_RIGHT_TX"]:
-        if col in merged_filtered_df.columns:
-            merged_filtered_df.drop(columns=[col], inplace=True)
+    merged_filtered_df = _drop_present(
+        merged_filtered_df,
+        ["AGFUS_LEFT_CDS", "AGFUS_RIGHT_CDS", "AGFUS_LEFT_TX", "AGFUS_RIGHT_TX"])
 
     # --- Build FusionCategory (STAR/AGFusion) and TranscriptKey
     star_cat = merged_filtered_df["PROT_FUSION_TYPE"].map({
@@ -589,9 +602,7 @@ def main():
             on="FusionKey",
             how="inner"
         )
-        for c in ["JunctionReads","SpanningFrags","CounterFusionLeftReads","CounterFusionRightReads"]:
-            if c in merged_class_i_df.columns:
-                merged_class_i_df.drop(columns=[c], inplace=True)
+        merged_class_i_df = _drop_present(merged_class_i_df, PVACFUSE_DROP_COLUMNS)
         review_frames.append(merged_class_i_df)
         review_class_i_df = replace_sequences_with_counts(merged_class_i_df)
         review_class_i_path = f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv"
@@ -618,9 +629,7 @@ def main():
             on="FusionKey",
             how="inner"
         )
-        for c in ["JunctionReads","SpanningFrags","CounterFusionLeftReads","CounterFusionRightReads"]:
-            if c in merged_class_ii_df.columns:
-                merged_class_ii_df.drop(columns=[c], inplace=True)
+        merged_class_ii_df = _drop_present(merged_class_ii_df, PVACFUSE_DROP_COLUMNS)
         review_frames.append(merged_class_ii_df)
         review_class_ii_df = replace_sequences_with_counts(merged_class_ii_df)
         review_class_ii_path = f"{fusion_dir}/tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv"
