@@ -17,21 +17,85 @@ Date: August 2024 (rev)
 """
 
 # ---- PARSE ARGUMENTS -------------------------------------------------------
-def parse_arguments():
+HELP_DESCRIPTION = """\
+Filter fusion candidates from FusionInspector, annotate them with STAR-Fusion
+and AGFusion, and merge them with pVACfuse epitope predictions so they can be
+reviewed.
+
+Inputs (read from <working-base>/<final-results>/):
+  rnaseq/fusioninspector_evidence/finspector.FusionInspector.fusions.tsv   (required)
+  rnaseq/star_fusion/results/star-fusion.fusion_predictions.abridged.coding_effect.tsv  (required)
+  rnaseq/star_fusion/results/agfusion_results/ or agfusion_results.zip     (optional)
+  pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv                             (optional)
+  pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv                            (optional)
+
+Filtering:
+  1. Support: JunctionReadCount > 0 and JunctionReadCount + SpanningFragCount > 5.
+  2. Readthrough: keep a fusion if either partner is a fusion gene in the cancer
+     gene list (Role in Cancer contains "fusion"), or the partners are on
+     different chromosomes, or they are on the same chromosome but on different
+     strands or more than 1 Mb apart.
+
+Outputs (written to --output-dir; default <working-base>/<final-results>/fusion_review/):
+  tumor-exome.all_epitopes.aggregated.mhc_i.review.tsv
+  tumor-exome.all_epitopes.aggregated.mhc_ii.review.tsv
+  Each is only written if the matching pVACfuse file exists.
+"""
+
+HELP_EPILOG = """\
+example:
+  python3 filter_fusions.py --working-base $WORKING_BASE --final-results final_results
+
+The older option names -WB and --fin_results are still accepted.
+"""
+
+
+def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
-        description="Filter fusions identified by FusionInspector and consolidate information from multiple fusion tools."
+        description=HELP_DESCRIPTION,
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "-WB",
-        required=True,
-        help="Path to the gcp_immuno folder of the trial (WORKING_BASE). Should include trailing slash (e.g., /.../gcp_immuno/).",
+        "-w", "--working-base",
+        dest="working_base",
+        metavar="DIR",
+        help="(required) Case working directory that contains the final results folder "
+             "(the $WORKING_BASE used in the README). A trailing slash is optional.",
     )
     parser.add_argument(
-        "-f", "--fin_results",
-        required=True,
-        help="Final results folder name (under -WB). Output fusion_review/ will be created here."
+        "-f", "--final-results",
+        dest="final_results",
+        metavar="NAME",
+        help="(required) Name of the final results folder inside the working base "
+             "(e.g. final_results).",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "-o", "--output-dir",
+        dest="output_dir",
+        metavar="DIR",
+        help="Directory to write the review TSVs to; created if it does not exist. "
+             "Default: <working-base>/<final-results>/fusion_review/",
+    )
+    parser.add_argument(
+        "-c", "--cancer-genes",
+        dest="cancer_genes",
+        metavar="TSV",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "CancerGeneCensus-Mar2023.tsv"),
+        help="Cancer gene list TSV with 'Gene Symbol' and 'Role in Cancer' columns "
+             "(Cancer Gene Census format). Default: CancerGeneCensus-Mar2023.tsv "
+             "next to this script.",
+    )
+    # Older option names, kept for backward compatibility but hidden from --help.
+    parser.add_argument("-WB", "--WB", dest="working_base", help=argparse.SUPPRESS)
+    parser.add_argument("--fin_results", dest="final_results", help=argparse.SUPPRESS)
+
+    args = parser.parse_args(argv)
+    missing = [opt for opt, val in (("--working-base", args.working_base),
+                                    ("--final-results", args.final_results)) if not val]
+    if missing:
+        parser.error("the following arguments are required: " + ", ".join(missing))
+    return args
 
 # ---- HELPERS ---------------------------------------------------------------
 def _safe_glob_one(pattern: str):
@@ -213,14 +277,14 @@ def _norm_cds(x):
 # ---- MAIN ------------------------------------------------------------------
 def main():
     args = parse_arguments()
-    final_result = args.fin_results
+    results_dir = os.path.join(args.working_base, args.final_results)
 
     fusioninspector_path = (
-        f"{args.WB}{final_result}/rnaseq/fusioninspector_evidence/finspector.FusionInspector.fusions.tsv"
+        f"{results_dir}/rnaseq/fusioninspector_evidence/finspector.FusionInspector.fusions.tsv"
     )
     fusion_candidates_df = pd.read_csv(fusioninspector_path, sep="\t")
 
-    fusion_dir = f"{args.WB}{final_result}/fusion_review"
+    fusion_dir = os.path.expanduser(args.output_dir) if args.output_dir else os.path.join(results_dir, "fusion_review")
     pathlib.Path(fusion_dir).mkdir(parents=True, exist_ok=True)
 
     # --- Support filters
@@ -234,7 +298,7 @@ def main():
     # (c) same chromosome AND (different strands OR abs(posL - posR) > 1,000,000)
     # NOTE: The code keeps same-chr/same-strand fusions only if they are FAR apart (>1Mb).
     # (This matches your code; original comment said '< 1,000,000', which would be opposite.)
-    cancer_genes = pd.read_csv("~/workspace/fusion_review/scripts/CancerGeneCensus-Mar2023.tsv", sep="\t")
+    cancer_genes = pd.read_csv(os.path.expanduser(args.cancer_genes), sep="\t")
     fusion_genes = cancer_genes[cancer_genes["Role in Cancer"].str.contains("fusion", case=False, na=False)]["Gene Symbol"].tolist()
 
     # Build boolean condition
@@ -256,7 +320,7 @@ def main():
     filtered_df = fusion_candidates_df_filt.loc[condition].copy()
 
     # --- Merge STAR-Fusion coding effects
-    star_fusion_path = f"{args.WB}{final_result}/rnaseq/star_fusion/results/star-fusion.fusion_predictions.abridged.coding_effect.tsv"
+    star_fusion_path = f"{results_dir}/rnaseq/star_fusion/results/star-fusion.fusion_predictions.abridged.coding_effect.tsv"
     star_fusion_df = pd.read_csv(star_fusion_path, sep="\t")
 
     merged_filtered_df = pd.merge(
@@ -274,8 +338,8 @@ def main():
 
     # --- AGFusion enrichment (optional)
     BP_TOLERANCE = 25
-    ag_dir = f"{args.WB}{final_result}/rnaseq/star_fusion/results/agfusion_results"
-    ag_zip = f"{args.WB}{final_result}/rnaseq/star_fusion/results/agfusion_results.zip"
+    ag_dir = f"{results_dir}/rnaseq/star_fusion/results/agfusion_results"
+    ag_zip = f"{results_dir}/rnaseq/star_fusion/results/agfusion_results.zip"
     agfusion_view = _collect_agfusion_view(ag_dir=ag_dir if os.path.isdir(ag_dir) else None,
                                            ag_zip=ag_zip if os.path.isfile(ag_zip) else None)
 
@@ -320,8 +384,8 @@ def main():
     )
 
     # --- pVACfuse-driven upgrade for no_cds_prediction and/or NA transcripts
-    map_i_nocat,  map_i_part  = _build_pvac_maps(f"{args.WB}{final_result}/pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv")
-    map_ii_nocat, map_ii_part = _build_pvac_maps(f"{args.WB}{final_result}/pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv")
+    map_i_nocat,  map_i_part  = _build_pvac_maps(f"{results_dir}/pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv")
+    map_ii_nocat, map_ii_part = _build_pvac_maps(f"{results_dir}/pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv")
 
     merged_filtered_df["FusionKey_nocat"] = merged_filtered_df["FusionPartners"] + "." + merged_filtered_df["TranscriptKey"]
 
@@ -360,7 +424,7 @@ def main():
 
     # --- Merge with pVACfuse aggregated outputs (MHC I & II)
     try:
-        pvacfuse_file_mhc_i = _safe_glob_one(f"{args.WB}{final_result}/pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv")
+        pvacfuse_file_mhc_i = _safe_glob_one(f"{results_dir}/pVACfuse/mhc_i/*.all_epitopes.aggregated.tsv")
         pvacfuse_df_mhc_i = pd.read_csv(pvacfuse_file_mhc_i, sep="\t")
         pvacfuse_df_mhc_i["FusionKey"] = pvacfuse_df_mhc_i["ID"].str.replace(
             r"^\d+\.(.*?\.(?:frameshift_fusion|inframe_fusion))\.\d+$", r"\1", regex=True
@@ -385,7 +449,7 @@ def main():
         print(f"[WARN] Skipping MHC I merge: {e}")
 
     try:
-        pvacfuse_file_mhc_ii = _safe_glob_one(f"{args.WB}{final_result}/pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv")
+        pvacfuse_file_mhc_ii = _safe_glob_one(f"{results_dir}/pVACfuse/mhc_ii/*.all_epitopes.aggregated.tsv")
         pvacfuse_df_mhc_ii = pd.read_csv(pvacfuse_file_mhc_ii, sep="\t")
         pvacfuse_df_mhc_ii["FusionKey"] = pvacfuse_df_mhc_ii["ID"].str.replace(
             r"^\d+\.(.*?\.(?:frameshift_fusion|inframe_fusion))\.\d+$", r"\1", regex=True
